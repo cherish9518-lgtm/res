@@ -1,7 +1,7 @@
 {
   "available": {},
   "config": {
-    "end": "2027-01-15",
+    "end": "2027-01-07",
     "paused": false,
     "start": "2026-12-28",
     "time_from": null,
@@ -19,5 +19,5 @@
   "fail_count": 0,
   "initialized": true,
   "menu_version": 1,
-  "tg_offset": 168763424
+  "tg_offset": 168763425
 }
