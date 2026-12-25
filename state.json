@@ -1,0 +1,13 @@
+{
+  "available": {
+    "2027-01-08": [
+      "11:30"
+    ],
+    "2027-01-15": [
+      "10:00"
+    ]
+  },
+  "fail_count": 0,
+  "initialized": true,
+  "tg_offset": 0
+}
