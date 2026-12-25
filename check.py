@@ -13,6 +13,7 @@ GitHub Actions가 10분마다 한 번씩 실행한다. 표준 라이브러리만
   python3 check.py --dry-run  # 예약 확인만 (텔레그램·저장 안 함)
   DEBUG=1 python3 check.py    # 네이버 응답 원문도 출력
 """
+import http.client
 import json
 import os
 import re
@@ -102,7 +103,7 @@ def gql(op_name: str, query: str, variables: dict) -> dict:
     ).encode("utf-8")
     try:
         status, text = http_post(f"{GRAPHQL_URL}?opName={op_name}", body, HEADERS)
-    except (urllib.error.URLError, OSError) as e:
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
         raise NaverError(f"{op_name}: 연결 실패 ({e})") from e
 
     if DEBUG:
@@ -535,15 +536,22 @@ def check_all(now: datetime, prev_available: dict, cfg: dict) -> dict:
 
 
 # ── 텔레그램 ─────────────────────────────────────────────────────────────
+def _secret(name: str) -> str:
+    """비밀값을 읽는다. 붙여 넣을 때 딸려 온 공백·줄바꿈은 떼어 낸다."""
+    return (os.environ.get(name) or "").strip()
+
+
 def tg_call(method: str, params: dict):
-    token = os.environ.get("TELEGRAM_BOT_TOKEN")
-    if not token or not os.environ.get("TELEGRAM_CHAT_ID"):
+    token = _secret("TELEGRAM_BOT_TOKEN")
+    if not token or not _secret("TELEGRAM_CHAT_ID"):
         raise NotifyError("TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID 가 설정되지 않음")
+    if not re.fullmatch(r"\d+:[A-Za-z0-9_-]+", token):
+        raise NotifyError("TELEGRAM_BOT_TOKEN 형식이 맞지 않음 (숫자:글자 형태여야 함)")
     body = urllib.parse.urlencode(params).encode("utf-8")
     headers = {"Content-Type": "application/x-www-form-urlencoded"}
     try:
         status, resp = http_post(f"https://api.telegram.org/bot{token}/{method}", body, headers)
-    except (urllib.error.URLError, OSError) as e:
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as e:
         # 주소에 토큰이 들어 있으므로 예외 원문 대신 종류만 남긴다.
         raise NotifyError(f"텔레그램 연결 실패 ({type(e).__name__})") from None
     if status != 200:
@@ -556,7 +564,7 @@ def tg_call(method: str, params: dict):
 
 def send_telegram(text: str) -> None:
     tg_call("sendMessage", {
-        "chat_id": os.environ.get("TELEGRAM_CHAT_ID"),
+        "chat_id": _secret("TELEGRAM_CHAT_ID"),
         "text": text,
         "disable_web_page_preview": "true",
     })
@@ -574,7 +582,7 @@ def poll_commands(state: dict) -> list:
         state["tg_offset"] = (last[-1]["update_id"] + 1) if last else 0
         return []
     updates = tg_call("getUpdates", {"offset": offset, "limit": 100, "timeout": 0}) or []
-    my_chat = str(os.environ.get("TELEGRAM_CHAT_ID"))
+    my_chat = _secret("TELEGRAM_CHAT_ID")
     texts = []
     for u in updates:
         if not isinstance(u, dict) or not isinstance(u.get("update_id"), int):
