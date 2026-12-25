@@ -310,9 +310,9 @@ def parse_period(arg: str, today: date) -> tuple:
     """
     toks = DATE_RE.findall(arg)
     if not toks:
-        raise ValueError("날짜를 찾지 못했습니다. 예: 기간 12/28~1/10")
+        raise ValueError("날짜를 찾지 못했습니다. 예: /period 12/28~1/10")
     if len(toks) > 2:
-        raise ValueError("날짜는 시작과 끝 두 개만 적어 주세요. 예: 기간 12/28~1/10")
+        raise ValueError("날짜는 시작과 끝 두 개만 적어 주세요. 예: /period 12/28~1/10")
     try:
         ey, em, ed = toks[-1]
         if ey:
@@ -332,7 +332,7 @@ def parse_period(arg: str, today: date) -> tuple:
                 if start > end:
                     start = date(end.year - 1, int(sm), int(sd))
     except ValueError:
-        raise ValueError("달력에 없는 날짜입니다. 예: 기간 12/28~1/10") from None
+        raise ValueError("달력에 없는 날짜입니다. 예: /period 12/28~1/10") from None
     if start > end:
         raise ValueError("시작 날짜가 끝 날짜보다 늦습니다.")
     if end < today:
@@ -345,7 +345,7 @@ def parse_period(arg: str, today: date) -> tuple:
 def parse_weekdays(arg: str) -> list:
     a = arg.replace(" ", "").replace(",", "").replace("요일", "")
     if not a:
-        raise ValueError("요일을 적어 주세요. 예: 요일 금토일")
+        raise ValueError("요일을 적어 주세요. 예: /days 금토일")
     if a in RESET_WORDS:
         return list(range(7))
     picked = set()
@@ -357,7 +357,7 @@ def parse_weekdays(arg: str) -> list:
         a = a.replace("평일", "")
     for ch in a:
         if ch not in WEEKDAYS:
-            raise ValueError("요일을 이해하지 못했습니다. 예: 요일 금토일 / 요일 주말 / 요일 전체")
+            raise ValueError("요일을 이해하지 못했습니다. 예: /days 금토일 , /days 주말 , /days 전체")
         picked.add(WEEKDAYS.index(ch))
     return sorted(picked)
 
@@ -365,19 +365,19 @@ def parse_weekdays(arg: str) -> list:
 def parse_time_window(arg: str) -> tuple:
     a = arg.strip()
     if not a:
-        raise ValueError("시간을 적어 주세요. 예: 시간 18~22")
+        raise ValueError("시간을 적어 주세요. 예: /time 18~22")
     if a.replace(" ", "") in RESET_WORDS:
         return None, None
     found = TIME_RE.findall(a)
     if not found or len(found) > 2:
-        raise ValueError("시간을 이해하지 못했습니다. 예: 시간 18~22 / 시간 18시 이후 / 시간 전체")
+        raise ValueError("시간을 이해하지 못했습니다. 예: /time 18~22 , /time 18시 이후 , /time 전체")
     times = []
     for h, m in found:
         h, m = int(h), int(m or 0)
         if h == 24 and m == 0:
             h, m = 23, 59
         if not (0 <= h <= 23 and 0 <= m <= 59):
-            raise ValueError("시간은 24시간제로 적어 주세요. 예: 시간 18~22")
+            raise ValueError("시간은 24시간제로 적어 주세요. 예: /time 18~22")
         times.append(f"{h:02d}:{m:02d}")
     if len(times) == 2:
         if times[0] > times[1]:
@@ -390,48 +390,80 @@ def parse_time_window(arg: str) -> tuple:
 
 HELP_TEXT = "\n".join([
     "보낼 수 있는 명령",
-    "기간 12/28~1/10",
-    "요일 금토일  (되돌리기: 요일 전체)",
-    "시간 18~22  (되돌리기: 시간 전체)",
-    "상태",
-    "중지 / 시작",
+    "/period 12/28~1/10  (= 기간 12/28~1/10)",
+    "/days 금토일  (= 요일 금토일, 되돌리기: /days 전체)",
+    "/time 18~22  (= 시간 18~22, 되돌리기: /time 전체)",
+    "/status  (= 상태)",
+    "/stop , /resume  (= 중지, 시작)",
     "",
     "한 번 정하면 바꿀 때까지 유지됩니다.",
     "명령은 다음 확인 때(10분쯤 안에) 반영되고 그때 답장이 옵니다.",
 ])
+
+# 텔레그램의 "/" 메뉴에는 영문 소문자 명령만 올릴 수 있어서 영문 이름을 같이 둔다.
+MENU_VERSION = 1
+MENU = [
+    ("period", "기간 지정 — 예: /period 12/28~1/10"),
+    ("days", "요일 지정 — 예: /days 금토일 , /days 전체"),
+    ("time", "시간 지정 — 예: /time 18~22 , /time 전체"),
+    ("status", "현재 조건과 지금 가능한 날짜"),
+    ("stop", "확인 멈추기"),
+    ("resume", "다시 시작"),
+    ("help", "명령 목록"),
+]
+COMMAND_WORDS = [                    # (동작, 인식하는 말)
+    ("period", ("기간", "period")),
+    ("days", ("요일", "days")),
+    ("time", ("시간", "time")),
+    ("status", ("상태", "status")),
+    ("stop", ("중지", "stop")),
+    ("resume", ("시작", "재개", "resume", "start")),
+    ("help", ("도움말", "help")),
+]
+
+
+def split_command(raw: str) -> tuple:
+    """'/period@my_bot 12/28~1/10' → ('period', '12/28~1/10'). 모르는 말이면 (None, 원문)."""
+    t = raw.strip().lstrip("/").strip()
+    low = t.lower()
+    for action, words in COMMAND_WORDS:
+        for w in words:
+            if low.startswith(w):
+                rest = re.sub(r"^@\w+", "", t[len(w):])
+                return action, rest.strip()
+    return None, t
 
 
 def apply_commands(texts: list, cfg: dict, today: date) -> tuple:
     """명령을 cfg에 반영한다. (답장 목록, 조건이 바뀌었나, 상태를 물었나)"""
     replies, changed, want_status, need_help = [], False, False, False
     for raw in texts:
-        t = raw.strip().lstrip("/").strip()
-        low = t.lower()
+        action, arg = split_command(raw)
         try:
-            if low.startswith("기간"):
-                cfg["start"], cfg["end"] = parse_period(t[2:], today)
+            if action == "period":
+                cfg["start"], cfg["end"] = parse_period(arg, today)
                 changed = True
-            elif low.startswith("요일"):
-                cfg["weekdays"] = parse_weekdays(t[2:])
+            elif action == "days":
+                cfg["weekdays"] = parse_weekdays(arg)
                 changed = True
-            elif low.startswith("시간"):
-                cfg["time_from"], cfg["time_to"] = parse_time_window(t[2:])
+            elif action == "time":
+                cfg["time_from"], cfg["time_to"] = parse_time_window(arg)
                 changed = True
-            elif low.startswith("상태"):
+            elif action == "status":
                 want_status = True
-            elif low.startswith("중지"):
+            elif action == "stop":
                 cfg["paused"] = True
-                replies.append("확인을 멈췄습니다. '시작'을 보내면 다시 확인합니다.")
-            elif low.startswith(("시작", "재개")):
+                replies.append("확인을 멈췄습니다. /resume 을 보내면 다시 확인합니다.")
+            elif action == "resume":
                 if cfg["paused"]:
                     cfg["paused"] = False
                     changed = True
                 else:
                     need_help = True
-            elif low.startswith(("도움말", "help", "start")):
+            elif action == "help":
                 need_help = True
             else:
-                replies.append(f"이해하지 못했습니다: {t[:40]}")
+                replies.append(f"이해하지 못했습니다: {arg[:40]}")
                 need_help = True
         except ValueError as e:
             replies.append(str(e))
@@ -677,6 +709,14 @@ def run(now: datetime, dry_run: bool = False) -> int:
 
     # 1) 텔레그램으로 온 명령 반영
     replies, changed, want_status = [], False, False
+    if not dry_run and state.get("menu_version") != MENU_VERSION:
+        try:
+            tg_call("setMyCommands", {"commands": json.dumps(
+                [{"command": c, "description": d} for c, d in MENU], ensure_ascii=False)})
+            state["menu_version"] = MENU_VERSION
+            log('텔레그램 "/" 메뉴 등록')
+        except NotifyError as e:
+            log(f"메뉴 등록 실패: {e}")
     if not dry_run:
         try:
             texts = poll_commands(state)
@@ -697,7 +737,7 @@ def run(now: datetime, dry_run: bool = False) -> int:
     if cfg["paused"]:
         log("중지 상태입니다. 네이버는 확인하지 않습니다.")
         if want_status or changed:
-            try_notify("지금은 중지 상태입니다. '시작'을 보내면 다시 확인합니다.\n" + describe_config(cfg))
+            try_notify("지금은 중지 상태입니다. /resume 을 보내면 다시 확인합니다.\n" + describe_config(cfg))
         return finish(0)
 
     # 3) 기간이 끝났으면 한 번 알리고, 새 기간이 올 때까지 쉰다.
@@ -706,7 +746,7 @@ def run(now: datetime, dry_run: bool = False) -> int:
         if state.get("ended_for") != cfg["end"] or want_status:
             if try_notify(
                 f"감시 기간({describe_config(cfg)})이 끝났습니다.\n"
-                "새 기간을 보내면 다시 확인합니다. 예: 기간 2/1~2/14"
+                "새 기간을 보내면 다시 확인합니다. 예: /period 2/1~2/14"
             ):
                 state["ended_for"] = cfg["end"]
         return finish(0)
@@ -770,7 +810,7 @@ def run(now: datetime, dry_run: bool = False) -> int:
             title = "감시 시작 (10분 간격)" if first else "설정을 적용했습니다"
             tail = "\n\n앞으로는 마감이 풀린 날짜가 생길 때만 알립니다."
             if first:
-                tail += f"\n조건을 바꾸려면 '도움말'을 보내세요.\n{BOOKING_URL}"
+                tail += f"\n조건을 바꾸려면 / 를 눌러 명령을 고르세요. (/help)\n{BOOKING_URL}"
             notify(build_overview(title, cfg, available) + tail)
             state["initialized"] = True
             state.pop("rebaseline", None)
