@@ -1,13 +1,9 @@
 {
-  "available": {
-    "2027-01-15": [
-      "10:00"
-    ]
-  },
+  "available": {},
   "config": {
-    "end": "2027-01-31",
+    "end": "2027-01-15",
     "paused": false,
-    "start": "2026-12-01",
+    "start": "2026-12-28",
     "time_from": null,
     "time_to": null,
     "weekdays": [
@@ -23,5 +19,5 @@
   "fail_count": 0,
   "initialized": true,
   "menu_version": 1,
-  "tg_offset": 168763422
+  "tg_offset": 168763424
 }
