@@ -1,44 +1,60 @@
 name: 네이버 예약 빈자리 확인
 
+# 한 번 켜지면 5시간 30분 동안 계속 돌면서 10분마다 네이버를 확인하고,
+# 끝날 때 다음 실행을 스스로 이어 준다 (이어달리기).
+# GitHub의 예약 실행은 몇 시간씩 밀릴 수 있어서 10분 간격을 맡길 수 없다.
+
 on:
   schedule:
-    # 10분 간격. 정각(0분)은 GitHub 쪽이 가장 붐벼 밀리기 쉬워 3분부터 시작한다.
-    - cron: '3-59/10 * * * *'
+    # 예비용: 이어달리기가 끊겼을 때 다시 시작시킨다. 이미 돌고 있으면 뒤에서 기다린다.
+    - cron: '17 */3 * * *'
   workflow_dispatch:
     inputs:
       debug:
         description: '네이버 응답 원문을 기록에 출력'
         type: boolean
         default: false
+      minutes:
+        description: '이번 실행의 길이(분). 비워 두면 330'
+        type: string
+        default: '330'
 
 permissions:
   contents: write   # state.json 저장용
+  actions: write    # 다음 실행을 이어 주는 용도
 
 concurrency:
-  group: naver-booking-watch
+  group: naver-booking-watch   # 동시에 하나만 돈다
   cancel-in-progress: false
 
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
 
-      - name: 예약 상태 확인
+      - name: git 설정
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: 예약 확인 (10분 간격, 5시간 30분 동안)
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           DEBUG: ${{ inputs.debug && '1' || '' }}
-        run: python3 check.py
+          LOOP_MINUTES: ${{ inputs.minutes || '330' }}
+          CHECK_INTERVAL_MIN: '10'
+          STATE_PUSH_CMD: 'sh push_state.sh'
+        run: python3 check.py --loop
 
       - name: 상태 저장
         if: always()
-        run: |
-          if [ ! -f state.json ]; then echo "상태 파일 없음"; exit 0; fi
-          git add state.json
-          if git diff --cached --quiet; then echo "변화 없음"; exit 0; fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "상태 갱신 [skip ci]"
-          git push
+        run: sh push_state.sh
+
+      - name: 다음 실행 이어 주기
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run check.yml --ref main -R ${{ github.repository }}

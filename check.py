@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """네이버 예약 빈자리 확인 → 텔레그램 알림.
 
-한 번 실행하면 정해 둔 기간·요일·시간 조건에 맞는 날짜의 예약 상태를 조회하고,
-직전 실행 때는 마감이었는데 지금은 예약할 수 있는 날짜만 알린다.
-GitHub Actions가 10분마다 한 번씩 실행한다. 표준 라이브러리만 쓴다.
+정해 둔 기간·요일·시간 조건에 맞는 날짜의 예약 상태를 10분마다 조회하고,
+직전에는 마감이었는데 지금은 예약할 수 있는 날짜만 알린다. 표준 라이브러리만 쓴다.
+
+GitHub Actions에서 --loop 로 실행한다. 한 번 켜지면 5시간 30분 동안 계속 돌면서
+10분마다 네이버를 확인하고, 그 사이에는 텔레그램 명령을 기다렸다가 바로 답한다.
+끝날 때 다음 실행을 스스로 이어 준다 (.github/workflows/check.yml).
 
 조건은 텔레그램에서 봇에게 보내서 바꾼다 (한 번 정하면 바꿀 때까지 유지):
-  기간 12/28~1/10 · 요일 금토일 · 시간 18~22 · 상태 · 중지 · 시작 · 도움말
+  /period 12/28~1/10 · /days 금토일 · /time 18~22 · /status · /stop · /resume · /help
 
 실행:
-  python3 check.py            # 명령 확인 + 예약 확인 + 알림 + 상태 저장
+  python3 check.py --loop     # 계속 돌기 (LOOP_MINUTES 분 동안, CHECK_INTERVAL_MIN 분 간격)
+  python3 check.py            # 한 번만: 명령 확인 + 예약 확인 + 알림 + 상태 저장
   python3 check.py --dry-run  # 예약 확인만 (텔레그램·저장 안 함)
   DEBUG=1 python3 check.py    # 네이버 응답 원문도 출력
 """
@@ -17,6 +21,7 @@ import http.client
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import urllib.error
@@ -58,6 +63,12 @@ FAIL_NOTIFY_AFTER = 6        # 연속 실패가 이 횟수가 되면 한 번 알
 RATE_LIMIT_MARKERS = ("toomanyrequests", "too many requests", "rate limit", "ratelimit")
 WEEKDAYS = "월화수목금토일"
 STATS = {"watch_days": 0, "sale_days": 0}   # 마지막 조회의 대상 일수·판매일 수 (요약 메시지용)
+LAST_CHECK = {"at": None}    # 이 프로세스에서 마지막으로 네이버 확인에 성공한 시각
+
+LOOP_MINUTES = float(os.environ.get("LOOP_MINUTES") or 330)          # --loop 한 번의 길이
+CHECK_INTERVAL_MIN = float(os.environ.get("CHECK_INTERVAL_MIN") or 10)  # 네이버 확인 간격
+LONG_POLL_SEC = 25           # 텔레그램 명령을 기다리는 한 번의 길이
+STATE_PUSH_CMD = os.environ.get("STATE_PUSH_CMD") or ""   # 상태가 바뀌면 실행할 명령 (저장소에 기록)
 
 
 class NaverError(Exception):
@@ -397,7 +408,6 @@ HELP_TEXT = "\n".join([
     "/stop , /resume  (= 중지, 시작)",
     "",
     "한 번 정하면 바꿀 때까지 유지됩니다.",
-    "명령은 다음 확인 때(10분쯤 안에) 반영되고 그때 답장이 옵니다.",
 ])
 
 # 텔레그램의 "/" 메뉴에는 영문 소문자 명령만 올릴 수 있어서 영문 이름을 같이 둔다.
@@ -573,7 +583,7 @@ def _secret(name: str) -> str:
     return (os.environ.get(name) or "").strip()
 
 
-def tg_call(method: str, params: dict):
+def tg_call(method: str, params: dict, timeout: int = 20):
     token = _secret("TELEGRAM_BOT_TOKEN")
     if not token or not _secret("TELEGRAM_CHAT_ID"):
         raise NotifyError("TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID 가 설정되지 않음")
@@ -582,7 +592,9 @@ def tg_call(method: str, params: dict):
     body = urllib.parse.urlencode(params).encode("utf-8")
     headers = {"Content-Type": "application/x-www-form-urlencoded"}
     try:
-        status, resp = http_post(f"https://api.telegram.org/bot{token}/{method}", body, headers)
+        status, resp = http_post(
+            f"https://api.telegram.org/bot{token}/{method}", body, headers, timeout=timeout
+        )
     except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as e:
         # 주소에 토큰이 들어 있으므로 예외 원문 대신 종류만 남긴다.
         raise NotifyError(f"텔레그램 연결 실패 ({type(e).__name__})") from None
@@ -602,8 +614,10 @@ def send_telegram(text: str) -> None:
     })
 
 
-def poll_commands(state: dict) -> list:
-    """지난 실행 뒤로 내 대화방에 온 메시지 본문 목록.
+def poll_commands(state: dict, wait: int = 0) -> list:
+    """지난 확인 뒤로 내 대화방에 온 메시지 본문 목록.
+
+    wait 초 동안 새 메시지를 기다린다 (그 전에 오면 바로 돌아온다).
 
     처음 실행할 때는 그동안 쌓인 메시지(봇을 처음 열 때 보낸 /start 등)를
     명령으로 치지 않고 건너뛴다. 다른 사람이 봇에게 보낸 메시지는 무시한다.
@@ -613,7 +627,9 @@ def poll_commands(state: dict) -> list:
         last = tg_call("getUpdates", {"offset": -1, "limit": 1, "timeout": 0}) or []
         state["tg_offset"] = (last[-1]["update_id"] + 1) if last else 0
         return []
-    updates = tg_call("getUpdates", {"offset": offset, "limit": 100, "timeout": 0}) or []
+    updates = tg_call(
+        "getUpdates", {"offset": offset, "limit": 100, "timeout": int(wait)}, timeout=int(wait) + 15
+    ) or []
     my_chat = _secret("TELEGRAM_CHAT_ID")
     texts = []
     for u in updates:
@@ -679,10 +695,24 @@ def save_state(state: dict) -> None:
     except OSError:
         pass
     STATE_FILE.write_text(text, encoding="utf-8")
+    if STATE_PUSH_CMD:
+        # 오래 도는 실행이 중간에 끊겨도 설정과 직전 상태가 남도록 바뀔 때마다 기록한다.
+        try:
+            r = subprocess.run(STATE_PUSH_CMD, shell=True, timeout=90,
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                log(f"상태 기록 실패: {(r.stderr or r.stdout).strip()[-200:]}")
+        except (OSError, subprocess.SubprocessError) as e:
+            log(f"상태 기록 실패: {type(e).__name__}")
 
 
 # ── 실행 ─────────────────────────────────────────────────────────────────
-def run(now: datetime, dry_run: bool = False) -> int:
+def run(now: datetime, dry_run: bool = False, texts=None, do_check: bool = True) -> int:
+    """한 번의 처리.
+
+    texts: 이미 받아 온 명령 목록. None이면 여기서 텔레그램을 확인한다.
+    do_check: 네이버 확인 차례인지. False여도 조건이 바뀌었으면 바로 확인한다.
+    """
     state = load_state()
     cfg = load_config(state)
     prev = state.get("available") if isinstance(state.get("available"), dict) else {}
@@ -718,11 +748,12 @@ def run(now: datetime, dry_run: bool = False) -> int:
         except NotifyError as e:
             log(f"메뉴 등록 실패: {e}")
     if not dry_run:
-        try:
-            texts = poll_commands(state)
-        except NotifyError as e:
-            log(f"명령 확인 실패: {e}")
-            texts = []
+        if texts is None:
+            try:
+                texts = poll_commands(state)
+            except NotifyError as e:
+                log(f"명령 확인 실패: {e}")
+                texts = []
         if texts:
             log(f"명령 {len(texts)}건 수신")
             replies, changed, want_status = apply_commands(texts, cfg, today)
@@ -752,6 +783,17 @@ def run(now: datetime, dry_run: bool = False) -> int:
         return finish(0)
 
     need_baseline = bool(state.get("rebaseline")) or not state.get("initialized")
+
+    # 확인 차례가 아니고 조건도 그대로면 네이버를 두드리지 않는다.
+    if not do_check and not changed and not need_baseline:
+        if want_status:
+            if LAST_CHECK["at"] is None:
+                do_check = True                      # 아직 확인한 적이 없으면 지금 확인
+            else:
+                mins = max(0, int((now - LAST_CHECK["at"]).total_seconds() // 60))
+                try_notify(build_overview(f"현재 설정 ({mins}분 전 확인 기준)", cfg, prev))
+        if not do_check:
+            return finish(0)
 
     def report_without_check(reason: str) -> None:
         """네이버를 못 본 실행에서 설정 변경·상태 요청에 답한다."""
@@ -796,6 +838,7 @@ def run(now: datetime, dry_run: bool = False) -> int:
         report_without_check("네이버 확인 실패")
         return finish(0)
 
+    LAST_CHECK["at"] = now
     state["fail_count"] = 0
     recovered = bool(state.pop("fail_notified", False))
     for day, times in sorted(available.items()):
@@ -838,7 +881,47 @@ def run(now: datetime, dry_run: bool = False) -> int:
     return finish(exit_code)
 
 
+def loop(minutes: float, interval_min: float) -> int:
+    """minutes 분 동안 돈다. interval_min 분마다 네이버를 확인하고,
+    그 사이에는 텔레그램 명령을 기다렸다가 오면 바로 처리한다."""
+    deadline = time.monotonic() + minutes * 60
+    next_check = time.monotonic()                    # 시작하자마자 한 번 확인
+    log(f"계속 실행 시작: {minutes:g}분 동안, 네이버 확인 {interval_min:g}분 간격")
+    while time.monotonic() < deadline:
+        due = time.monotonic() >= next_check
+        texts = None
+        if not due:
+            wait = int(max(1, min(LONG_POLL_SEC, next_check - time.monotonic())))
+            state = load_state()
+            before = state.get("tg_offset")
+            try:
+                texts = poll_commands(state, wait=wait)
+            except NotifyError as e:
+                log(f"명령 확인 실패: {e}")
+                time.sleep(min(15, wait))
+                continue
+            if state.get("tg_offset") != before:
+                save_state(state)
+            if not texts:
+                continue
+        now = datetime.now(KST)
+        if due:
+            log(f"── 확인 {now:%m-%d %H:%M} KST")
+        try:
+            run(now, texts=texts, do_check=due)
+        except Exception as e:                       # 한 번의 오류로 전체가 멈추지 않게
+            log(f"예상 밖 오류: {type(e).__name__}: {e}")
+            time.sleep(30)
+        if due:
+            next_check = time.monotonic() + interval_min * 60
+    log("계속 실행 종료 (다음 실행이 이어받습니다)")
+    return 0
+
+
 def main() -> int:
+    if "--loop" in sys.argv[1:]:
+        log(f"대상 {BOOKING_URL}")
+        return loop(LOOP_MINUTES, CHECK_INTERVAL_MIN)
     dry_run = "--dry-run" in sys.argv[1:]
     now = datetime.now(KST)
     log(f"확인 시각 {now:%Y-%m-%d %H:%M} KST / 대상 {BOOKING_URL}")
