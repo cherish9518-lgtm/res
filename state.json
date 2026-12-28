@@ -2,7 +2,7 @@
   "available": {},
   "config": {
     "end": "2027-01-07",
-    "paused": false,
+    "paused": true,
     "start": "2026-12-28",
     "time_from": null,
     "time_to": null,
