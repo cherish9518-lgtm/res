@@ -1,9 +1,5 @@
 {
-  "available": {
-    "2027-01-02": [
-      "11:30"
-    ]
-  },
+  "available": {},
   "config": {
     "end": "2027-01-07",
     "paused": false,
